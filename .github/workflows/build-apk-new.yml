@@ -1,0 +1,220 @@
+name: Build Clash of Chess APK
+
+# How to use: open the Actions tab, choose "Build Clash of Chess APK", press "Run workflow".
+# The app name (Clash of Chess) and package ID (com.kingschess.game) come from capacitor.config.json.
+# They are CHECKED twice: in the Android project before the build, and inside the finished APK.
+# If either is wrong, the build stops with a clear error and no APK is published.
+#
+# Works in two layouts:
+#   A) the project ZIP is in the repository root (the ZIP is unpacked here), or
+#   B) the project folders are in the repository root (capacitor.config.json is in the root).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  EXPECTED_NAME: "Clash of Chess"
+  EXPECTED_PACKAGE: "com.kingschess.game"
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Get the repository files
+        uses: actions/checkout@v4
+
+      - name: Find the project (unpack the ZIP if needed)
+        id: find
+        shell: bash
+        run: |
+          set -e
+          if [ -f capacitor.config.json ]; then
+            DIR="."
+          else
+            COUNT=$(ls ./*.zip 2>/dev/null | wc -l)
+            if [ "$COUNT" -eq 0 ]; then
+              echo "::error::No project found. Upload the project ZIP file to the repository root and run again."
+              exit 1
+            fi
+            if [ "$COUNT" -gt 1 ]; then
+              echo "::error::More than one ZIP file is in the repository root. Keep only the newest project ZIP and delete the old ones."
+              ls -l ./*.zip
+              exit 1
+            fi
+            ZIP=$(ls ./*.zip)
+            echo "Unpacking $ZIP"
+            mkdir -p _project
+            unzip -q "$ZIP" -d _project
+            CFG=$(find _project -name capacitor.config.json -not -path '*/node_modules/*' | head -n 1)
+            if [ -z "$CFG" ]; then
+              echo "::error::The ZIP does not contain capacitor.config.json. Upload the correct project ZIP."
+              exit 1
+            fi
+            DIR=$(dirname "$CFG")
+          fi
+          echo "Project folder: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Check that the game file is exactly your original
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: node scripts/verify-original.js
+
+      - name: Check the name and package in capacitor.config.json
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          NAME=$(node -p "require('./capacitor.config.json').appName")
+          ID=$(node -p "require('./capacitor.config.json').appId")
+          echo "appName = $NAME"
+          echo "appId   = $ID"
+          if [ "$NAME" != "$EXPECTED_NAME" ]; then
+            echo "::error::capacitor.config.json has appName '$NAME' but it must be '$EXPECTED_NAME'."
+            exit 1
+          fi
+          if [ "$ID" != "$EXPECTED_PACKAGE" ]; then
+            echo "::error::capacitor.config.json has appId '$ID' but it must be '$EXPECTED_PACKAGE'."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: npm install --no-audit --no-fund
+
+      - name: Prepare offline fonts
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: node scripts/prepare-fonts.js
+
+      - name: Create the Android project
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          if [ ! -d android ]; then npx cap add android; fi
+
+      - name: Check the name and package in the Android project
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          STRINGS=android/app/src/main/res/values/strings.xml
+          echo "--- $STRINGS"
+          cat "$STRINGS"
+          if ! grep -q "<string name=\"app_name\">$EXPECTED_NAME</string>" "$STRINGS"; then
+            echo "::error::Android app_name in strings.xml is not '$EXPECTED_NAME'. The label under the icon would be wrong."
+            exit 1
+          fi
+          if ! grep -rq "$EXPECTED_PACKAGE" android/app/build.gradle; then
+            echo "::error::Package '$EXPECTED_PACKAGE' not found in android/app/build.gradle."
+            exit 1
+          fi
+          echo "OK: Android project uses '$EXPECTED_NAME' and '$EXPECTED_PACKAGE'."
+
+      - name: Make app icon and splash screen
+        id: assets
+        continue-on-error: true
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: >
+          npx capacitor-assets generate --android
+          --iconBackgroundColor '#0c0b09' --iconBackgroundColorDark '#0c0b09'
+          --splashBackgroundColor '#0c0b09' --splashBackgroundColorDark '#0c0b09'
+
+      - name: Warn if icon creation failed
+        if: steps.assets.outcome == 'failure'
+        run: echo "::warning::The custom icon and splash screen could not be created. The APK still builds, with the default icon."
+
+      - name: Apply Android settings (portrait, no extra permissions, dark bars)
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: node scripts/patch-android.js
+
+      - name: Copy the web files into the Android project
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: npx cap sync android
+
+      - name: Build the APK
+        working-directory: ${{ steps.find.outputs.dir }}/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Name the APK file
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          if [ ! -f "$APK" ]; then
+            echo "::error::The APK file was not created. Open the 'Build the APK' step above to see why."
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$APK" dist/Clash-of-Chess-debug.apk
+          ls -l dist
+
+      - name: Verify the finished APK (package ID and app name)
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          AAPT=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name aapt2 2>/dev/null | sort | tail -n 1)
+          if [ -z "$AAPT" ]; then
+            echo "::warning::aapt2 not found. The package ID and app name inside the APK were NOT verified."
+            exit 0
+          fi
+          "$AAPT" dump badging dist/Clash-of-Chess-debug.apk > badging.txt
+          PKG=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" badging.txt | head -n 1)
+          LABEL=$(sed -n "s/^application-label:'\(.*\)'$/\1/p" badging.txt | head -n 1)
+          {
+            echo "### APK check"
+            echo "| Item | Found | Expected |"
+            echo "|---|---|---|"
+            echo "| Package ID | $PKG | $EXPECTED_PACKAGE |"
+            echo "| App name | $LABEL | $EXPECTED_NAME |"
+            echo ""
+            echo '```'
+            grep -E "^package:|^application-label:|^sdkVersion|^targetSdkVersion|^uses-permission|^launchable-activity" badging.txt || true
+            echo '```'
+            echo "If no 'uses-permission' line is shown above, the app asks for no permissions."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$PKG" != "$EXPECTED_PACKAGE" ]; then
+            echo "::error::The APK package ID is '$PKG' but it must be '$EXPECTED_PACKAGE'."
+            exit 1
+          fi
+          if [ "$LABEL" != "$EXPECTED_NAME" ]; then
+            echo "::error::The APK app name is '$LABEL' but it must be '$EXPECTED_NAME'."
+            exit 1
+          fi
+          echo "OK: APK package ID and app name are correct."
+
+      - name: Save the APK (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Clash-of-Chess-APK
+          path: ${{ steps.find.outputs.dir }}/dist/Clash-of-Chess-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish the APK on the Releases page (direct download, no ZIP)
+        continue-on-error: true
+        working-directory: ${{ steps.find.outputs.dir }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest-apk --yes --cleanup-tag --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh release create latest-apk dist/Clash-of-Chess-debug.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Clash of Chess APK (latest build)" \
+            --notes "Debug APK for personal testing. Download Clash-of-Chess-debug.apk below and install it on your Android phone." \
+            --prerelease
+          {
+            echo "### Download your APK"
+            echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/latest-apk"
+          } >> "$GITHUB_STEP_SUMMARY"
