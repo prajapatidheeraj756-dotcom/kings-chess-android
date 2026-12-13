@@ -1,16 +1,27 @@
 name: Build Clash of Chess APK
 
-# How to use: open the Actions tab, choose "Build Clash of Chess APK", press "Run workflow".
-# The app name (Clash of Chess) and package ID (com.kingschess.game) come from capacitor.config.json.
-# They are CHECKED twice: in the Android project before the build, and inside the finished APK.
-# If either is wrong, the build stops with a clear error and no APK is published.
-#
-# Works in two layouts:
-#   A) the project ZIP is in the repository root (the ZIP is unpacked here), or
-#   B) the project folders are in the repository root (capacitor.config.json is in the root).
+# How to use (Actions tab -> "Build Clash of Chess APK" -> Run workflow):
+#   publish = test    -> builds and checks the signed APK, saves it under Artifacts, and makes a small TEST prerelease.
+#   publish = public  -> the same, and also makes the public release "v<version>" (the version comes from package.json).
+# This workflow NEVER deletes or overwrites any existing Release, tag or asset.
+# Needed once: 4 repository secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD).
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "test = build + check only (small test prerelease). public = also make the public release v<version>."
+        required: true
+        default: "test"
+        type: choice
+        options:
+          - test
+          - public
+      zip_name:
+        description: "Project ZIP file name in the repository root (used only if the project folders are not uploaded directly)"
+        required: false
+        default: "clash-of-chess-android-project-v1.2.0.zip"
+        type: string
 
 permissions:
   contents: write
@@ -18,10 +29,11 @@ permissions:
 env:
   EXPECTED_NAME: "Clash of Chess"
   EXPECTED_PACKAGE: "com.kingschess.game"
+  APK_NAME: "Clash-of-Chess.apk"
 
 jobs:
   build:
-    name: Build debug APK
+    name: Build signed APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -29,25 +41,37 @@ jobs:
       - name: Get the repository files
         uses: actions/checkout@v4
 
+      - name: Check the signing secrets exist
+        env:
+          K1: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          K2: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          K3: ${{ secrets.ANDROID_KEY_ALIAS }}
+          K4: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for n in K1:ANDROID_KEYSTORE_BASE64 K2:ANDROID_KEYSTORE_PASSWORD K3:ANDROID_KEY_ALIAS K4:ANDROID_KEY_PASSWORD; do
+            var="${n%%:*}"; name="${n##*:}"
+            if [ -z "${!var}" ]; then echo "::error::Secret $name is missing. Add it in Settings > Secrets and variables > Actions."; missing=1; fi
+          done
+          [ "$missing" = 0 ] || exit 1
+          echo "All 4 signing secrets are present."
+
       - name: Find the project (unpack the ZIP if needed)
         id: find
         shell: bash
+        env:
+          ZIPNAME: ${{ inputs.zip_name }}
         run: |
           set -e
           if [ -f capacitor.config.json ]; then
             DIR="."
           else
-            COUNT=$(ls ./*.zip 2>/dev/null | wc -l)
-            if [ "$COUNT" -eq 0 ]; then
-              echo "::error::No project found. Upload the project ZIP file to the repository root and run again."
+            ZIP="./$ZIPNAME"
+            if [ ! -f "$ZIP" ]; then
+              echo "::error::The file $ZIPNAME is not in the repository root. Upload it, or type the right ZIP name when you run the workflow."
+              ls -l ./*.zip 2>/dev/null || true
               exit 1
             fi
-            if [ "$COUNT" -gt 1 ]; then
-              echo "::error::More than one ZIP file is in the repository root. Keep only the newest project ZIP and delete the old ones."
-              ls -l ./*.zip
-              exit 1
-            fi
-            ZIP=$(ls ./*.zip)
             echo "Unpacking $ZIP"
             mkdir -p _project
             unzip -q "$ZIP" -d _project
@@ -60,6 +84,18 @@ jobs:
           fi
           echo "Project folder: $DIR"
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          VERSION=$(node -p "require('./$DIR/package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Version: $VERSION"
+
+      - name: Check the package ID in the project
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          ID=$(node -p "require('./capacitor.config.json').appId")
+          NAME=$(node -p "require('./capacitor.config.json').appName")
+          echo "appId=$ID appName=$NAME"
+          [ "$ID" = "$EXPECTED_PACKAGE" ] || { echo "::error::appId is $ID but must be $EXPECTED_PACKAGE"; exit 1; }
+          [ "$NAME" = "$EXPECTED_NAME" ] || { echo "::error::appName is $NAME but must be $EXPECTED_NAME"; exit 1; }
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -76,22 +112,6 @@ jobs:
         working-directory: ${{ steps.find.outputs.dir }}
         run: node scripts/verify-original.js
 
-      - name: Check the name and package in capacitor.config.json
-        working-directory: ${{ steps.find.outputs.dir }}
-        run: |
-          NAME=$(node -p "require('./capacitor.config.json').appName")
-          ID=$(node -p "require('./capacitor.config.json').appId")
-          echo "appName = $NAME"
-          echo "appId   = $ID"
-          if [ "$NAME" != "$EXPECTED_NAME" ]; then
-            echo "::error::capacitor.config.json has appName '$NAME' but it must be '$EXPECTED_NAME'."
-            exit 1
-          fi
-          if [ "$ID" != "$EXPECTED_PACKAGE" ]; then
-            echo "::error::capacitor.config.json has appId '$ID' but it must be '$EXPECTED_PACKAGE'."
-            exit 1
-          fi
-
       - name: Install dependencies
         working-directory: ${{ steps.find.outputs.dir }}
         run: npm install --no-audit --no-fund
@@ -104,22 +124,6 @@ jobs:
         working-directory: ${{ steps.find.outputs.dir }}
         run: |
           if [ ! -d android ]; then npx cap add android; fi
-
-      - name: Check the name and package in the Android project
-        working-directory: ${{ steps.find.outputs.dir }}
-        run: |
-          STRINGS=android/app/src/main/res/values/strings.xml
-          echo "--- $STRINGS"
-          cat "$STRINGS"
-          if ! grep -q "<string name=\"app_name\">$EXPECTED_NAME</string>" "$STRINGS"; then
-            echo "::error::Android app_name in strings.xml is not '$EXPECTED_NAME'. The label under the icon would be wrong."
-            exit 1
-          fi
-          if ! grep -rq "$EXPECTED_PACKAGE" android/app/build.gradle; then
-            echo "::error::Package '$EXPECTED_PACKAGE' not found in android/app/build.gradle."
-            exit 1
-          fi
-          echo "OK: Android project uses '$EXPECTED_NAME' and '$EXPECTED_PACKAGE'."
 
       - name: Make app icon and splash screen
         id: assets
@@ -134,87 +138,134 @@ jobs:
         if: steps.assets.outcome == 'failure'
         run: echo "::warning::The custom icon and splash screen could not be created. The APK still builds, with the default icon."
 
-      - name: Apply Android settings (portrait, no extra permissions, dark bars)
+      - name: Apply Android settings (portrait, permissions, dark bars, version)
         working-directory: ${{ steps.find.outputs.dir }}
         run: node scripts/patch-android.js
+
+      - name: Check the Android project uses the right package
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          grep -q "$EXPECTED_PACKAGE" android/app/build.gradle || { echo "::error::android/app/build.gradle does not contain $EXPECTED_PACKAGE"; exit 1; }
+          DIRPATH=$(echo "$EXPECTED_PACKAGE" | tr . /)
+          [ -f "android/app/src/main/java/$DIRPATH/MainActivity.java" ] || { echo "::error::MainActivity is not in $DIRPATH"; exit 1; }
+          echo "Package folder OK: $DIRPATH"
 
       - name: Copy the web files into the Android project
         working-directory: ${{ steps.find.outputs.dir }}
         run: npx cap sync android
 
-      - name: Build the APK
+      - name: Build the release APK (unsigned)
         working-directory: ${{ steps.find.outputs.dir }}/android
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
-      - name: Name the APK file
+      - name: Align and sign the APK
+        id: sign
         working-directory: ${{ steps.find.outputs.dir }}
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          APK=android/app/build/outputs/apk/debug/app-debug.apk
-          if [ ! -f "$APK" ]; then
-            echo "::error::The APK file was not created. Open the 'Build the APK' step above to see why."
-            exit 1
-          fi
+          set -e
+          BT=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/* | sort -V | tail -n 1)
+          echo "Build tools: $BT"
+          UNSIGNED=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "Unsigned APK: $UNSIGNED"
+          KS="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$KS_B64" | tr -d ' \n\r' | base64 -d > "$KS"
           mkdir -p dist
-          cp "$APK" dist/Clash-of-Chess-debug.apk
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
+            --out "dist/$APK_NAME" "$RUNNER_TEMP/aligned.apk"
+          rm -f "$KS" "$RUNNER_TEMP/aligned.apk"
+          echo "bt=$BT" >> "$GITHUB_OUTPUT"
           ls -l dist
 
-      - name: Verify the finished APK (package ID and app name)
+      - name: Verify the APK (signature, name, package, version, permissions)
         working-directory: ${{ steps.find.outputs.dir }}
+        env:
+          BT: ${{ steps.sign.outputs.bt }}
+          WANT_VERSION: ${{ steps.find.outputs.version }}
         run: |
-          AAPT=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name aapt2 2>/dev/null | sort | tail -n 1)
-          if [ -z "$AAPT" ]; then
-            echo "::warning::aapt2 not found. The package ID and app name inside the APK were NOT verified."
-            exit 0
-          fi
-          "$AAPT" dump badging dist/Clash-of-Chess-debug.apk > badging.txt
-          PKG=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" badging.txt | head -n 1)
-          LABEL=$(sed -n "s/^application-label:'\(.*\)'$/\1/p" badging.txt | head -n 1)
+          set -e
+          APK="dist/$APK_NAME"
+          "$BT/apksigner" verify --verbose --print-certs "$APK" | tee signer.txt
+          "$BT/aapt2" dump badging "$APK" > badging.txt
+          "$BT/aapt2" dump xmltree --file AndroidManifest.xml "$APK" > manifest.txt || true
+          fail=0
+          grep -q "^package: name='$EXPECTED_PACKAGE'" badging.txt || { echo "::error::Package is not $EXPECTED_PACKAGE"; fail=1; }
+          grep -q "^application-label:'$EXPECTED_NAME'" badging.txt || { echo "::error::App label is not $EXPECTED_NAME"; fail=1; }
+          grep -q "versionName='$WANT_VERSION'" badging.txt || { echo "::error::versionName is not $WANT_VERSION"; fail=1; }
+          grep -q "application-debuggable" badging.txt && { echo "::error::APK is debuggable"; fail=1; }
+          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true\|Verified using v3 scheme (APK Signature Scheme v3): true" signer.txt || { echo "::error::Signature not verified"; fail=1; }
+          # AndroidX adds one private permission named <package>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION.
+          # Only this app itself can hold it (signature level); it is not shown to users. Everything else must be VIBRATE only.
+          PERMS=$(grep -o "^uses-permission: name='[^']*'" badging.txt | sed "s/.*name='//;s/'//" | grep -v "^$EXPECTED_PACKAGE\.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION$" | sort | tr '\n' ' ')
+          echo "Permissions: $PERMS"
+          [ "$PERMS" = "android.permission.VIBRATE " ] || { echo "::error::Unexpected permissions: $PERMS (expected only android.permission.VIBRATE in this version)"; fail=1; }
+          SHA1=$(grep "certificate SHA-1 digest" signer.txt | head -n 1 | sed 's/.*: //')
+          SHA256=$(grep "certificate SHA-256 digest" signer.txt | head -n 1 | sed 's/.*: //')
           {
-            echo "### APK check"
-            echo "| Item | Found | Expected |"
-            echo "|---|---|---|"
-            echo "| Package ID | $PKG | $EXPECTED_PACKAGE |"
-            echo "| App name | $LABEL | $EXPECTED_NAME |"
-            echo ""
+            echo "### APK checks"
             echo '```'
-            grep -E "^package:|^application-label:|^sdkVersion|^targetSdkVersion|^uses-permission|^launchable-activity" badging.txt || true
+            grep -E "^package:|^application-label:|^sdkVersion|^targetSdkVersion|^uses-permission" badging.txt || true
             echo '```'
-            echo "If no 'uses-permission' line is shown above, the app asks for no permissions."
+            echo "Signing certificate SHA-1: \`$SHA1\`"
+            echo
+            echo "Signing certificate SHA-256: \`$SHA256\`"
+            echo
+            echo "(The same fingerprints must appear in every future release. If they change, phones will refuse to update the app.)"
           } | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ "$PKG" != "$EXPECTED_PACKAGE" ]; then
-            echo "::error::The APK package ID is '$PKG' but it must be '$EXPECTED_PACKAGE'."
-            exit 1
-          fi
-          if [ "$LABEL" != "$EXPECTED_NAME" ]; then
-            echo "::error::The APK app name is '$LABEL' but it must be '$EXPECTED_NAME'."
-            exit 1
-          fi
-          echo "OK: APK package ID and app name are correct."
+          [ "$fail" = 0 ] || exit 1
 
       - name: Save the APK (Artifacts)
         uses: actions/upload-artifact@v4
         with:
           name: Clash-of-Chess-APK
-          path: ${{ steps.find.outputs.dir }}/dist/Clash-of-Chess-debug.apk
+          path: ${{ steps.find.outputs.dir }}/dist/Clash-of-Chess.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish the APK on the Releases page (direct download, no ZIP)
-        continue-on-error: true
+      - name: Publish the release (never deletes anything)
         working-directory: ${{ steps.find.outputs.dir }}
         env:
           GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.publish }}
+          VERSION: ${{ steps.find.outputs.version }}
         run: |
-          gh release delete latest-apk --yes --cleanup-tag --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
-          gh release create latest-apk dist/Clash-of-Chess-debug.apk \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "Clash of Chess APK (latest build)" \
-            --notes "Debug APK for personal testing. Download Clash-of-Chess-debug.apk below and install it on your Android phone." \
-            --prerelease
-          {
-            echo "### Download your APK"
-            echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/latest-apk"
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -e
+          if [ "$MODE" = "public" ]; then
+            TAG="v$VERSION"
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "::error::Release $TAG already exists. It was NOT changed or deleted. Raise the version in package.json for a new release."
+              exit 1
+            fi
+            NOTES=RELEASE_NOTES.md
+            [ -f "$NOTES" ] || { echo "Clash of Chess $VERSION" > "$RUNNER_TEMP/notes.md"; NOTES="$RUNNER_TEMP/notes.md"; }
+            gh release create "$TAG" "dist/$APK_NAME" \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Clash of Chess v$VERSION" --notes-file "$NOTES" --latest
+            {
+              echo "### Public release is ready"
+              echo "Release page: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+              echo
+              echo "Direct APK link (this version): https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$APK_NAME"
+              echo
+              echo "Direct APK link (always the newest): https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$APK_NAME"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            TAG="test-v$VERSION-run${GITHUB_RUN_NUMBER}"
+            gh release create "$TAG" "dist/$APK_NAME" \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Clash of Chess test build v$VERSION (run $GITHUB_RUN_NUMBER)" \
+              --notes "Test build for checking only." --prerelease
+            {
+              echo "### Test build is ready"
+              echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          
